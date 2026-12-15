@@ -234,3 +234,63 @@ test('API-key custom providers require owner-only environment.json and fail clos
   assert.equal(okBody.selected.model, 'custom-model');
   assert.equal(okBody.selected.reasoning_effort, 'none');
 });
+
+test('tracks suffixed tool results, parallel calls per door, completed running records, and composer predictions', async t => {
+  const home = await temp(t);
+  await provider(home, codex);
+  await provider(home, instance, { copy_of: codex });
+  for (const [id, ee] of [
+    ['run_parallel_wait', 'ee_work'],
+    ['run_back_to_turn', 'ee_work'],
+    ['run_done_on_disk_running', 'ee_work'],
+    ['run_maint_busy', 'ee_maint'],
+    ['run_maint_done', 'ee_maint'],
+  ]) {
+    await put(home, `state/runs/${id}.json`, {
+      id, ee, status: 'running', interface_state: { operator: { provider_runtime_interface: instance } },
+    });
+  }
+  const row = (kind, run, from, to, label) => ({
+    kind, trace: `trace:${run}:cp_wait`, from: { Interface: from }, to: { Interface: to },
+    artifact: { id: `${label}:hash`, content: Array(32).fill(2) }, recorded_at_unix_ms: now,
+  });
+  const rows = [
+    // Two parallel calls to the same door; only one returned (with a retry Arrival before Outbound).
+    row('InterfaceOutbound', 'run_parallel_wait', instance, 'system_worker', 'provider.transport.dispatch'),
+    row('InterfaceOutbound', 'run_parallel_wait', instance, 'system_memory_a', 'tool.call'),
+    row('InterfaceOutbound', 'run_parallel_wait', instance, 'system_memory_a', 'tool.call'),
+    row('InterfaceArrival', 'run_parallel_wait', 'system_memory_a', 'system_worker', 'memory.read__a.result'),
+    row('InterfaceArrival', 'run_parallel_wait', 'system_memory_a', 'system_worker', 'memory.read__a.result'),
+    row('InterfaceOutbound', 'run_parallel_wait', 'system_memory_a', instance, 'memory.read__a.result'),
+    // Both parallel calls returned, turn still open.
+    row('InterfaceOutbound', 'run_back_to_turn', instance, 'system_worker', 'provider.transport.dispatch'),
+    row('InterfaceOutbound', 'run_back_to_turn', instance, 'system_memory_b', 'tool.call'),
+    row('InterfaceOutbound', 'run_back_to_turn', instance, 'system_memory_b', 'tool.call'),
+    row('InterfaceOutbound', 'run_back_to_turn', 'system_memory_b', instance, 'memory.read__b.result'),
+    row('InterfaceOutbound', 'run_back_to_turn', 'system_memory_b', instance, 'memory.search__b.result'),
+    // Turn completed in ledger even though run record stays status=running on disk.
+    row('InterfaceOutbound', 'run_done_on_disk_running', instance, 'system_worker', 'provider.transport.dispatch'),
+    row('InterfaceOutbound', 'run_done_on_disk_running', instance, 'system_workspace_c', 'tool.call'),
+    row('InterfaceOutbound', 'run_done_on_disk_running', 'system_workspace_c', instance, 'workspace.exec__c.result'),
+    row('InterfaceOutbound', 'run_done_on_disk_running', instance, 'world_operator_chat', 'turn.completed'),
+    // Maintenance composer prediction: one in-flight, one completed.
+    row('InterfaceOutbound', 'run_maint_busy', 'system_client_maintenance', instance, 'provider.composer_prediction.request'),
+    row('InterfaceOutbound', 'run_maint_done', 'system_client_maintenance', instance, 'provider.composer_prediction.request'),
+    row('InterfaceOutbound', 'run_maint_done', instance, 'system_client_maintenance', 'provider.composer_prediction.result'),
+  ];
+  await write(home, 'ledger/movements.jsonl', rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+
+  const status = await observeHome(home, { now });
+  assert.equal(status.projects.ee_work.active.codex, 2);
+  assert.deepEqual(
+    status.projects.ee_work.runs.map(r => [r.run_id, r.phase]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['run_back_to_turn', 'turn_open'],
+      ['run_parallel_wait', 'awaiting_tool_result'],
+    ],
+  );
+  assert.equal(status.projects.ee_maint.active.codex, 1);
+  assert.deepEqual(status.projects.ee_maint.runs.map(r => [r.run_id, r.phase]), [
+    ['run_maint_busy', 'turn_open'],
+  ]);
+});
