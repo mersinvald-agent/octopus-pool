@@ -1,0 +1,43 @@
+# octopus-pool
+
+Pick an Octopus provider, model and reasoning effort using project load and account quota pace. Runs on macOS and Linux with Node.js 24+, no runtime packages, and no Orca CLI or service.
+
+Install on either OS (ensure `~/.local/bin` is on `PATH`):
+
+```sh
+mkdir -p "$HOME/.local/bin" "$HOME/dev" && git clone https://github.com/mersinvald-agent/octopus-pool.git "$HOME/dev/octopus-pool" && ln -s "$HOME/dev/octopus-pool/bin/octopus-pool" "$HOME/.local/bin/octopus-pool"
+```
+
+Update with `git -C "$HOME/dev/octopus-pool" pull --ff-only`.
+
+```sh
+octopus-pool status --ee ee_project_example --json
+octopus-pool pick --kind eng --ee ee_project_example --exclude-run run_caller --json
+# Once Octopus has admitted a review dispatch:
+octopus-pool record --kind review --ee ee_project_example --run-id run_id --agent codex
+octopus-pool init-config
+```
+
+- Home resolution: `--home`, then `OCTOPUS_HOME`, then `~/.octopus`. `--project` aliases `--ee`. A pick without either uses `OCTOPUS_EE_ID` or `ee_existence`; status without either includes all projects.
+- `pick` returns a candidate with exit 0, or all rejection reasons with exit 2. `--json` includes the selected candidate and all evaluated rows on success. Input and I/O errors exit 1. `--prefer` breaks score ties, and repeatable `--exclude-agent` / `--exclude-provider` and `--exclude-run` exclude dispatch targets and the caller's own load, respectively. `--allow-uninstalled` is for planning only.
+- Review and research-review share a per-project cap of two unique run IDs per local calendar day. `record` appends to `state/octopus-pool/dispatches.jsonl`; retries for the same project/run count only once, on the date of the first review record. Picks are snapshots, not reservations: serialize pick → create → record if dispatchers must enforce a hard cap across concurrent dispatches.
+- `init-config` writes defaults to `config/octopus-pool.json` without overwriting. Config overrides defaults at the field, provider-map entry or complete route entry level. Routes specify ordered `{agent, model, effort}` candidates; the default kinds are research, retrieve, eng, hard, review and research-review.
+
+## What it reads
+
+The router resolves installed provider families from `registry/interface` descriptors and their `copy_of` chains, and reads the project/run records and relevant turn/tool movements for project load. Availability is a local observation, not a guarantee that a provider will accept the next call. For the Claude CLI adapter specifically it requires a `claude` executable on `PATH` and a prior successful Claude turn in this Home's ledger; after a new install, make a successful Claude turn in Octopus before routing to it. The router does not open credentials, call account APIs, start providers, or modify any Octopus runs or ledger rows.
+
+Quotas are the newest matching native ledger snapshot or retained account token-count snapshot from Octopus-owned provider session rollouts. Status reports the source and observation time, not a new account query. Reset times are applied at pick time. Missing quota data is not a rejection; it gets the configured quota factor (default 0.30). Credits and `extraUsage` never affect routing.
+
+Use `--quotas-file quota.json` or `--quotas-file -` on status or pick to replace the observed windows for specific providers (unlisted providers keep native telemetry). The file maps agent or provider-interface IDs to window maps or `null` (explicitly unavailable). Windows are `session`, `weekly`, `fableWeekly`, and `monthly`; optional `resetsAt` is Unix **milliseconds** and optional `windowMinutes` is the window length:
+
+```json
+{
+  "codex": { "session": { "usedPercent": 22, "windowMinutes": 300 } },
+  "world_provider_claude_cli": { "fableWeekly": { "usedPercent": 48, "resetsAt": 1797894298000 } }
+}
+```
+
+## Library and tests
+
+Import `defaultConfig`, `observeHome` and `pickCandidate` from this package (or `./lib/index.js` in the checkout). `pickCandidate` is a pure scoring function when passed an explicit `now` and normalized load/quotas. See the tests for executable examples. Run `npm test` (no install step or dependencies).

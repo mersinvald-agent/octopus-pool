@@ -1,0 +1,13 @@
+{
+  "name": "octopus-pool",
+  "version": "0.1.0",
+  "description": "Standalone provider and quota routing for Octopus Homes",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "exports": "./lib/index.js",
+  "bin": { "octopus-pool": "./bin/octopus-pool" },
+  "scripts": { "test": "node --test" },
+  "repository": "github:mersinvald-agent/octopus-pool",
+  "license": "MIT",
+  "files": ["bin", "lib", "README.md", "LICENSE"]
+}

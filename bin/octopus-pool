@@ -1,0 +1,102 @@
+#!/usr/bin/env node
+import { readFile } from 'node:fs/promises';
+import { parseArgs } from 'node:util';
+import {
+  getRoute, initConfig, loadConfig, normalizeQuotaOverrides, observeHome, pickCandidate, recordDispatch, resolveHome,
+} from '../lib/index.js';
+import { isId } from '../lib/policy.js';
+
+const usage = `Usage:
+  octopus-pool pick --kind KIND [--ee EE] [--prefer AGENT] [--exclude-agent AGENT]
+                    [--exclude-provider ID] [--exclude-run RUN] [--quotas-file PATH|-]
+                    [--allow-uninstalled] [--home PATH] [--json]
+  octopus-pool status [--ee EE] [--quotas-file PATH|-] [--home PATH] [--json]
+  octopus-pool record --kind KIND --ee EE --run-id RUN [--agent AGENT] [--model MODEL] [--home PATH]
+  octopus-pool init-config [--home PATH]
+
+--project aliases --ee. Exclusions may be repeated. Picks default to
+OCTOPUS_EE_ID or ee_existence when no project is specified.
+`;
+const string = { type: 'string' };
+const multiple = { type: 'string', multiple: true };
+const bool = { type: 'boolean' };
+const scope = { ee: string, project: string };
+const view = { ...scope, json: bool, 'quotas-file': string };
+const commands = new Map([
+  ['pick', { ...view, kind: string, prefer: string, 'exclude-agent': multiple, 'exclude-provider': multiple,
+    'exclude-run': multiple, 'allow-uninstalled': bool }],
+  ['status', view],
+  ['record', { ...scope, kind: string, 'run-id': string, agent: string, model: string }],
+  ['init-config', {}],
+]);
+const output = value => console.log(JSON.stringify(value, null, 2));
+
+async function parseQuotas(path, config) {
+  if (!path) return {};
+  let data;
+  if (path === '-') {
+    process.stdin.setEncoding('utf8');
+    data = '';
+    for await (const chunk of process.stdin) data += chunk;
+  } else data = await readFile(path, 'utf8');
+  return normalizeQuotaOverrides(JSON.parse(data), config);
+}
+
+async function main([command, ...args]) {
+  if (!command || command === '--help' || command === '-h') {
+    console.log(usage.trimEnd());
+    return;
+  }
+  if (!commands.has(command)) throw new Error(`unknown command: ${command}`);
+  const { values } = parseArgs({
+    args, options: { ...commands.get(command), home: string, help: { type: 'boolean', short: 'h' } },
+  });
+  if (values.help) { console.log(usage.trimEnd()); return; }
+  const home = resolveHome(values.home);
+  if (command === 'init-config') { output(await initConfig(home)); return; }
+  if (values.ee && values.project && values.ee !== values.project) throw new Error('--ee and --project disagree');
+  const ee = values.ee ?? values.project ??
+    (command === 'pick' ? process.env.OCTOPUS_EE_ID || 'ee_existence' : undefined);
+  if (ee !== undefined && !isId(ee)) throw new Error('invalid EE ID');
+  if (['pick', 'record'].includes(command) && !values.kind) throw new Error('--kind is required');
+  if (command === 'record') {
+    output(await recordDispatch(home, { kind: values.kind, ee, runId: values['run-id'], agent: values.agent, model: values.model }));
+    return;
+  }
+  const config = await loadConfig(home);
+  if (command === 'pick') getRoute(config, values.kind);
+  const now = Date.now();
+  const observed = await observeHome(home, { config, ee, excludeRuns: values['exclude-run'], now });
+  const overrides = await parseQuotas(values['quotas-file'], config);
+  const quotas = Object.fromEntries(Object.entries(observed.quotas).map(([agent, snapshot]) =>
+    [agent, Object.hasOwn(overrides, agent) ? { source: 'override', rateLimits: overrides[agent] } : snapshot]));
+  if (command === 'status') {
+    if (values.json) output({ ee_id: ee ?? null, ...observed, quotas });
+    else {
+      for (const [agent, provider] of Object.entries(observed.providers)) {
+        const q = quotas[agent];
+        const windows = Object.entries(q?.rateLimits ?? {}).map(([name, window]) => `${name} ${window.usedPercent}% used`);
+        console.log(`${agent}: ${provider.available ? 'available' : provider.reason}; quota: ${windows.length ? windows.join(', ') + ' (' + q.source + ')' : 'unavailable'}`);
+      }
+      for (const [id, project] of Object.entries(observed.projects)) {
+        console.log(`${id}: ${Object.entries(project.active).map(([agent, n]) => `${agent}=${n}`).join(' ')}; reviews today=${observed.review.counts[id] ?? 0}`);
+      }
+    }
+    return;
+  }
+  const result = pickCandidate({
+    kind: values.kind, ee, config, now, providers: observed.providers,
+    load: observed.projects[ee]?.active,
+    quotas: Object.fromEntries(Object.entries(quotas).map(([agent, snapshot]) => [agent, snapshot?.rateLimits])),
+    reviewUsed: Object.hasOwn(observed.review.counts, ee) ? observed.review.counts[ee] : 0,
+    prefer: values.prefer, exclude: [...(values['exclude-agent'] ?? []), ...(values['exclude-provider'] ?? [])],
+    allowUninstalled: values['allow-uninstalled'],
+  });
+  if (!result.allowed) process.exitCode = 2;
+  output(values.json || !result.allowed ? result : result.selected);
+}
+
+main(process.argv.slice(2)).catch(error => {
+  console.error(`octopus-pool: ${error.message}`);
+  process.exitCode = 1;
+});

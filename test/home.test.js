@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  defaultConfig, initConfig, loadConfig, normalizeQuotaOverrides, observeHome, recordDispatch, reviewCounts,
+} from '../lib/index.js';
+
+const cli = fileURLToPath(new URL('../bin/octopus-pool', import.meta.url));
+const cmd = (home, args, opts) => spawnSync(process.execPath, [cli, ...args, '--home', home], { encoding: 'utf8', ...opts });
+const temp = async t => {
+  const path = await mkdtemp(join(tmpdir(), 'octopus-pool-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+};
+const write = async (home, path, text) => {
+  const target = join(home, path);
+  await mkdir(dirname(target), {recursive:true});
+  await writeFile(target, text);
+};
+const put = (home, path, data) => write(home, path, JSON.stringify(data) + '\n');
+const provider = (home, id, extra = {}) => put(home, `registry/interface/${id}/interface.json`,
+  { id, role: 'provider', interface_type: 'world', ...extra });
+const codex = 'world_provider_codex';
+const instance = codex + '_instance';
+const now = Date.parse('2026-12-15T12:00:00Z');
+
+async function fixture(t) {
+  const home = await temp(t);
+  await provider(home, codex);
+  await provider(home, instance, { copy_of: codex });
+  await provider(home, 'custom_instance', { copy_of: instance });
+  await provider(home, 'world_provider_claude_cli', {
+    interface_driver_config: { private_config: { opencodex: { adapter: 'claude-cli' } } },
+  });
+  for (const [id, ee, status, runtime] of [
+    ['run_busy', 'ee_project', 'running', instance],
+    ['run_pending', 'ee_project', 'idle', 'custom_instance'],
+    ['run_idle', 'ee_project', 'idle', instance],
+    ['run_elsewhere', 'ee_elsewhere', 'running', instance],
+  ]) {
+    await put(home, `state/runs/${id}.json`, { id, ee, status, interface_state: { operator: { provider_runtime_interface: runtime } } });
+  }
+  await put(home, 'state/ee_instances/ee_empty.json', { ee_id: 'ee_empty' });
+  await put(home, `interfaces/${instance}/codex-home/app-server-home/sessions/2026/12/15/rollout-a.jsonl`, {
+    type: 'event_msg', timestamp: '2026-12-15T11:00:00Z',
+    payload: { type: 'token_count', rate_limits: {
+      limit_id: 'codex', primary: { used_percent: 25, window_minutes: 10080, resets_at: 1797894298 },
+      credits: { balance: 'wrong' }, extraUsage: { used_percent: 100 },
+    } },
+  });
+  const hash = '01'.repeat(32);
+  await put(home, 'ledger/blobs/' + hash, {rateLimits: {
+    primary: { usedPercent: 20, windowDurationMins: 300 },
+    secondary: { usedPercent: 15, windowDurationMins: 10080, resetsAt: 1797894298 },
+    extraUsage: { usedPercent: 100 },
+  } });
+  const row = (kind, run, from, to, label, at = now) => ({
+    kind, trace: `trace:${run}:cp_wait`, from: { Interface: from }, to: { Interface: to },
+    artifact: { id: label + ':ignored', content: Array(32).fill(1) }, recorded_at_unix_ms: at,
+  });
+  const rows = [
+    row('InterfaceOutbound', 'run_pending', 'custom_instance', 'system_door', 'tool.call'),
+    row('InterfaceOutbound', 'run_idle', instance, 'system_door', 'tool.call'),
+    row('InterfaceArrival', 'run_idle', 'system_door', 'system_worker', 'tool.result'),
+    row('InterfaceOutbound', 'run_idle', instance, 'world_operator_chat_test', 'provider.account.rate_limits.updated'),
+  ];
+  await write(home, 'ledger/movements.jsonl', rows.map(r => JSON.stringify(r)).join('\n') + '\n{"partial":');
+  return home;
+}
+
+test('reads installed descriptors, copy chains, project load, pending tools, and latest native quota', async t => {
+  const home = await fixture(t);
+  const status = await observeHome(home, { now });
+  assert.equal(status.providers.codex.available, true);
+  assert.equal(status.providers.claude.installed, true);
+  assert.equal(status.providers.claude.available, false);
+  assert.equal(status.providers.antigravity.reason, 'provider_unavailable');
+  assert.equal(status.projects.ee_project.active.codex, 2);
+  assert.equal(status.projects.ee_elsewhere.active.codex, 1);
+  assert.equal(status.projects.ee_empty.active.codex, 0);
+  assert.deepEqual(status.projects.ee_project.runs.map(r => [r.run_id, r.phase]), [
+    ['run_busy', 'turn_open'], ['run_pending', 'awaiting_tool_result'],
+  ]);
+  assert.deepEqual(status.quotas.codex, {
+    provider_interface_id: instance, source: 'ledger', observed_at_ms: now, rateLimits: {
+      session: { usedPercent: 20, windowMinutes: 300 },
+      weekly: { usedPercent: 15, windowMinutes: 10080, resetsAt: 1797894298000 },
+    },
+  });
+  await rm(join(home, 'ledger/movements.jsonl'));
+  const scoped = await observeHome(home, { ee: 'ee_project', excludeRuns: ['run_busy'], now });
+  assert.deepEqual(Object.keys(scoped.projects), ['ee_project']);
+  assert.equal(scoped.projects.ee_project.active.codex, 0);
+  assert.equal(scoped.quotas.codex.source, 'session_rollout');
+  assert.deepEqual(scoped.quotas.codex.rateLimits, { weekly: { usedPercent: 25, windowMinutes: 10080, resetsAt: 1797894298000 } });
+});
+
+test('init-config does not overwrite and review tracks unique admitted dispatches across kinds and dates', async t => {
+  const home = await temp(t);
+  const config = defaultConfig();
+  assert.equal((await initConfig(home)).created, true);
+  await put(home, 'config/octopus-pool.json', { unavailable_quota_pct: 35 });
+  assert.equal((await initConfig(home)).created, false);
+  assert.equal((await loadConfig(home)).unavailable_quota_pct, 35);
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  const record = (kind, ee, runId, at = +start) => recordDispatch(home, {kind, ee, runId, now: at});
+  await record('review', 'ee_a', 'run_old', +start - 1);
+  await record('research-review', 'ee_a', 'run_old'); // A retry after midnight is not new work.
+  await record('eng', 'ee_a', 'run_eng');
+  await record('review', 'ee_a', 'run_a');
+  await record('research-review', 'ee_a', 'run_a');
+  await record('research-review', 'ee_a', 'run_b', +end - 1);
+  await record('research-review', 'ee_a', 'run_tomorrow', +end);
+  await record('review', 'ee_b', 'run_a');
+  assert.deepEqual((await reviewCounts(home, config, now)).counts, { ee_a: 2, ee_b: 1 });
+  assert.equal((await readFile(join(home, 'state/octopus-pool/dispatches.jsonl'), 'utf8')).trim().split('\n').length, 8);
+});
+
+test('CLI returns exit 2 with reasons, accepts file and stdin overrides, and does not dispatch on pick', async t => {
+  const home = await fixture(t);
+  const args = ['pick', '--kind', 'eng', '--project', 'ee_project', '--json'];
+  const good = cmd(home, args);
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(JSON.parse(good.stdout).selected.active, 2);
+  assert.equal(JSON.parse(good.stdout).selected.agent, 'codex');
+  const quotaFile = join(home, 'quotas.json');
+  await put(home, 'quotas.json', { codex: { session: {usedPercent: 99}, extraUsage: {usedPercent: 0} } });
+  for (const path of [quotaFile, '-']) {
+    const result = cmd(home, [...args, '--quotas-file', path], { input: await readFile(quotaFile, 'utf8') });
+    assert.equal(result.status, 2, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).candidates.map(r => r.reason), [
+      'provider_not_installed', 'quota_exhausted', 'provider_not_installed',
+    ]);
+  }
+  const planning = cmd(home, ['pick', '--kind', 'research', '--allow-uninstalled']);
+  assert.equal(planning.status, 0, planning.stderr);
+  assert.equal(JSON.parse(planning.stdout).available, false);
+  assert.equal(cmd(home, [...args, '--typo']).status, 1);
+  await assert.rejects(readFile(join(home, 'state/octopus-pool/dispatches.jsonl')), /ENOENT/);
+});
+
+test('CLI shares review cap between review kinds after record', async t => {
+  const home = await temp(t);
+  for (const [kind, id] of [['review', 'run_1'], ['research-review', 'run_2']]) {
+    const result = cmd(home, ['record', '--kind', kind, '--ee', 'ee', '--run-id', id]);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const result = cmd(home, ['pick', '--kind', 'review', '--ee', 'ee', '--allow-uninstalled']);
+  assert.equal(result.status, 2, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).candidates.map(r => r.reason), Array(3).fill('daily_cap_reached'));
+});
+
+test('quota overrides retain only validated windows', () => {
+  assert.deepEqual(normalizeQuotaOverrides({ [codex]: { rateLimits: { weekly: { usedPercent: 20, resetsAt: now }, extraUsage: {} } }, claude: null }), {
+    claude: {}, codex: { weekly: { usedPercent: 20, resetsAt: now } },
+  });
+  assert.throws(() => normalizeQuotaOverrides({codex: {weekly:{usedPercent: '20'}}}), /invalid quota window/);
+});
