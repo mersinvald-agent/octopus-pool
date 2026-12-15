@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -162,4 +162,75 @@ test('quota overrides retain only validated windows', () => {
     claude: {}, codex: { weekly: { usedPercent: 20, resetsAt: now } },
   });
   assert.throws(() => normalizeQuotaOverrides({codex: {weekly:{usedPercent: '20'}}}), /invalid quota window/);
+});
+
+test('API-key custom providers require owner-only environment.json and fail closed without cloud fallback', async t => {
+  const home = await temp(t);
+  await provider(home, 'world_provider_custom', {
+    interface_driver_config: {
+      transport: {
+        base_url: '',
+        base_url_env: 'OCTOPUS_PROVIDER_CUSTOM_BASE_URL',
+        auth_env_key: 'OCTOPUS_PROVIDER_CUSTOM_API_KEY',
+      },
+      private_config: {
+        opencodex: {
+          adapter: 'openai-chat',
+          credential_owner_interface: 'world_provider_custom',
+          model_env: 'OCTOPUS_PROVIDER_CUSTOM_MODEL',
+        },
+      },
+    },
+  });
+  await put(home, 'config/octopus-pool.json', {
+    schema_version: 1,
+    providers: { qwen4: 'world_provider_custom' },
+    routes: {
+      private: { candidates: [{ agent: 'qwen4', model: 'custom-model', effort: 'none' }] },
+      simple: { candidates: [{ agent: 'qwen4', model: 'custom-model', effort: 'none' }] },
+    },
+  });
+  const env = { ...process.env };
+  delete env.OCTOPUS_PROVIDER_CUSTOM_API_KEY;
+  delete env.OCTOPUS_PROVIDER_CUSTOM_BASE_URL;
+  delete env.OCTOPUS_PROVIDER_CUSTOM_MODEL;
+
+  // Missing environment.json fails closed with zero cloud fallback.
+  const missingPick = cmd(home, ['pick', '--kind', 'private', '--json'], { env });
+  assert.equal(missingPick.status, 2, missingPick.stderr);
+  const missingBody = JSON.parse(missingPick.stdout);
+  assert.equal(missingBody.allowed, false);
+  assert.equal(missingBody.candidates[0].detail, 'provider_credential_missing');
+
+  // World-readable environment.json fails closed as insecure.
+  const ownerDir = join(home, 'interfaces', 'world_provider_custom');
+  const envFile = join(ownerDir, 'environment.json');
+  await mkdir(ownerDir, { recursive: true });
+  await chmod(ownerDir, 0o700);
+  const secretSentinel = 'test-sentinel-never-echo-998877';
+  await writeFile(envFile, JSON.stringify({
+    schema_version: 1,
+    interface: 'world_provider_custom',
+    values: {
+      OCTOPUS_PROVIDER_CUSTOM_API_KEY: secretSentinel,
+      OCTOPUS_PROVIDER_CUSTOM_BASE_URL: 'https://igw.home.lan.mkl.dev/v1',
+      OCTOPUS_PROVIDER_CUSTOM_MODEL: 'qwen/qwen4-35b-a3b',
+    },
+  }) + '\n');
+  await chmod(envFile, 0o644);
+  const insecurePick = cmd(home, ['pick', '--kind', 'private', '--json'], { env });
+  assert.equal(insecurePick.status, 2, insecurePick.stderr);
+  assert.equal(JSON.parse(insecurePick.stdout).candidates[0].detail, 'provider_environment_insecure');
+
+  // Strict 0600 permissions mark provider available and never leak the secret value.
+  await chmod(envFile, 0o600);
+  const okPick = cmd(home, ['pick', '--kind', 'private', '--json'], { env });
+  assert.equal(okPick.status, 0, okPick.stderr);
+  assert.equal(okPick.stdout.includes(secretSentinel), false);
+  assert.equal(okPick.stderr.includes(secretSentinel), false);
+  const okBody = JSON.parse(okPick.stdout);
+  assert.equal(okBody.selected.agent, 'qwen4');
+  assert.equal(okBody.selected.provider_interface_id, 'world_provider_custom');
+  assert.equal(okBody.selected.model, 'custom-model');
+  assert.equal(okBody.selected.reasoning_effort, 'none');
 });
