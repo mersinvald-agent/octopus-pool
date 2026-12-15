@@ -294,3 +294,50 @@ test('tracks suffixed tool results, parallel calls per door, completed running r
     ['run_maint_busy', 'turn_open'],
   ]);
 });
+
+test('does not count runs paused on operator input, approval, or elicitation requests until resumed', async t => {
+  const home = await temp(t);
+  await provider(home, codex);
+  await provider(home, instance, { copy_of: codex });
+  for (const [id, status] of [
+    ['run_waiting_input', 'idle'],
+    ['run_waiting_approval', 'running'],
+    ['run_resumed_input', 'idle'],
+    ['run_resumed_resolved', 'idle'],
+  ]) {
+    await put(home, `state/runs/${id}.json`, {
+      id, ee: 'ee_work', status, interface_state: { operator: { provider_runtime_interface: instance } },
+    });
+  }
+  const row = (kind, run, from, to, label) => ({
+    kind, trace: `trace:${run}:cp_wait`, from: { Interface: from }, to: { Interface: to },
+    artifact: { id: `${label}:hash`, content: Array(32).fill(3) }, recorded_at_unix_ms: now,
+  });
+  const rows = [
+    // Waiting for human answer -> must not consume active concurrency.
+    row('InterfaceOutbound', 'run_waiting_input', instance, 'system_worker', 'provider.transport.dispatch'),
+    row('InterfaceOutbound', 'run_waiting_input', instance, 'world_operator_chat', 'operator.user_input.request'),
+    // Waiting for human approval -> must not consume active concurrency.
+    row('InterfaceOutbound', 'run_waiting_approval', instance, 'system_worker', 'turn.started'),
+    row('InterfaceOutbound', 'run_waiting_approval', instance, 'world_operator_chat', 'operator.approval.request'),
+    // Human replied -> back to active turn_open.
+    row('InterfaceOutbound', 'run_resumed_input', instance, 'system_worker', 'provider.transport.dispatch'),
+    row('InterfaceOutbound', 'run_resumed_input', instance, 'world_operator_chat', 'operator.user_input.request'),
+    row('InterfaceOutbound', 'run_resumed_input', 'world_operator_chat', instance, 'operator.user_input.response'),
+    // Provider emitted turn.operator_request.resolved -> back to active turn_open.
+    row('InterfaceOutbound', 'run_resumed_resolved', instance, 'system_worker', 'turn.started'),
+    row('InterfaceOutbound', 'run_resumed_resolved', instance, 'world_operator_chat', 'operator.elicitation.request'),
+    row('InterfaceOutbound', 'run_resumed_resolved', instance, 'world_operator_chat', 'turn.operator_request.resolved'),
+  ];
+  await write(home, 'ledger/movements.jsonl', rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+
+  const status = await observeHome(home, { now });
+  assert.equal(status.projects.ee_work.active.codex, 2);
+  assert.deepEqual(
+    status.projects.ee_work.runs.map(r => [r.run_id, r.phase]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['run_resumed_input', 'turn_open'],
+      ['run_resumed_resolved', 'turn_open'],
+    ],
+  );
+});
