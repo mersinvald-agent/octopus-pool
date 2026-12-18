@@ -5,13 +5,15 @@ import {
   getRoute, initConfig, loadConfig, normalizeQuotaOverrides, observeHome, pickCandidate, recordDispatch, resolveHome,
 } from '../lib/index.js';
 import { isId } from '../lib/policy.js';
+import { appendPickTelemetry, policyVersion } from '../lib/telemetry.js';
 
 const usage = `Usage:
   octopus-pool pick --kind KIND [--ee EE] [--prefer AGENT] [--exclude-agent AGENT]
                     [--exclude-provider ID] [--exclude-run RUN] [--quotas-file PATH|-]
-                    [--allow-uninstalled] [--home PATH] [--json]
+                    [--allow-uninstalled] [--home PATH] [--json] [--no-telemetry]
   octopus-pool status [--ee EE] [--quotas-file PATH|-] [--home PATH] [--json]
   octopus-pool record --kind KIND --ee EE --run-id RUN [--agent AGENT] [--model MODEL] [--home PATH]
+                      [--effort LEVEL|--reasoning-effort LEVEL] [--no-telemetry]
   octopus-pool init-config [--home PATH]
 
 --project aliases --ee. Exclusions may be repeated. Picks default to
@@ -24,9 +26,10 @@ const scope = { ee: string, project: string };
 const view = { ...scope, json: bool, 'quotas-file': string };
 const commands = new Map([
   ['pick', { ...view, kind: string, prefer: string, 'exclude-agent': multiple, 'exclude-provider': multiple,
-    'exclude-run': multiple, 'allow-uninstalled': bool }],
+    'exclude-run': multiple, 'allow-uninstalled': bool, 'no-telemetry': bool }],
   ['status', view],
-  ['record', { ...scope, kind: string, 'run-id': string, agent: string, model: string }],
+  ['record', { ...scope, kind: string, 'run-id': string, agent: string, model: string,
+    effort: string, 'reasoning-effort': string, 'no-telemetry': bool }],
   ['init-config', {}],
 ]);
 const output = value => console.log(JSON.stringify(value, null, 2));
@@ -60,7 +63,19 @@ async function main([command, ...args]) {
   if (ee !== undefined && !isId(ee)) throw new Error('invalid EE ID');
   if (['pick', 'record'].includes(command) && !values.kind) throw new Error('--kind is required');
   if (command === 'record') {
-    output(await recordDispatch(home, { kind: values.kind, ee, runId: values['run-id'], agent: values.agent, model: values.model }));
+    const alias = values['reasoning-effort'];
+    if (values.effort !== undefined && alias !== undefined && values.effort !== alias) {
+      throw new Error('--effort and --reasoning-effort disagree');
+    }
+    const row = await recordDispatch(home, {
+      kind: values.kind, ee, runId: values['run-id'], agent: values.agent, model: values.model,
+      effort: values.effort ?? alias,
+    });
+    appendPickTelemetry({
+      disabled: values['no-telemetry'], scope: row.ee_id, kind: row.kind, runId: row.run_id,
+      provider: row.agent, model: row.model, effort: row.effort, version: row.policy_version, selectedAt: row.recorded_at,
+    });
+    output(row);
     return;
   }
   const config = await loadConfig(home);
@@ -92,7 +107,15 @@ async function main([command, ...args]) {
     prefer: values.prefer, exclude: [...(values['exclude-agent'] ?? []), ...(values['exclude-provider'] ?? [])],
     allowUninstalled: values['allow-uninstalled'],
   });
-  if (!result.allowed) process.exitCode = 2;
+  if (result.allowed) {
+    const selected = result.selected;
+    appendPickTelemetry({
+      disabled: values['no-telemetry'], scope: ee, kind: result.kind, provider: selected.agent,
+      model: selected.model, effort: selected.reasoning_effort, version: policyVersion(config),
+      selectedAt: new Date().toISOString(), active: selected.active, pace: selected.pace,
+      rateLimits: quotas[selected.agent]?.rateLimits,
+    });
+  } else process.exitCode = 2;
   output(values.json || !result.allowed ? result : result.selected);
 }
 

@@ -10,7 +10,10 @@ import {
 } from '../lib/index.js';
 
 const cli = fileURLToPath(new URL('../bin/octopus-pool', import.meta.url));
-const cmd = (home, args, opts) => spawnSync(process.execPath, [cli, ...args, '--home', home], { encoding: 'utf8', ...opts });
+const cmd = (home, args, { env = process.env, ...opts } = {}) => spawnSync(
+  process.execPath, [cli, ...args, '--home', home],
+  { encoding: 'utf8', ...opts, env: { ...env, OCTOPUS_POOL_TELEMETRY_DISABLED: '1' } },
+);
 const temp = async t => {
   const path = await mkdtemp(join(tmpdir(), 'octopus-pool-'));
   t.after(() => rm(path, { recursive: true, force: true }));

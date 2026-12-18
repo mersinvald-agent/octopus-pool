@@ -38,6 +38,19 @@ Use `--quotas-file quota.json` or `--quotas-file -` on status or pick to replace
 }
 ```
 
+## Telemetry
+
+Successful `pick` and `record` commands append schema v1 JSONL to `~/.local/state/pool-telemetry/octopus-pool.jsonl`.
+If set, `XDG_STATE_HOME` replaces `~/.local/state`, and `POOL_TELEMETRY_DIR` replaces the telemetry directory.
+`OCTOPUS_POOL_TELEMETRY_PATH` overrides the full path.
+The telemetry file and its parent directory must be private and owned by the user who runs the command.
+Telemetry write failures leave the command result unchanged.
+
+Use `--no-telemetry` on either command or set `OCTOPUS_POOL_TELEMETRY_DISABLED=1` to skip telemetry.
+`record` still writes to the dispatch log and adds `effort` and `policy_version` to each entry.
+Use `--effort` or `--reasoning-effort` to record the actual effort.
+If omitted, `record` uses the effort of a unique candidate that matches the kind, agent, and model, or records `unknown`.
+
 ## Library and tests
 
 Import `defaultConfig`, `observeHome` and `pickCandidate` from this package (or `./lib/index.js` in the checkout). `pickCandidate` is a pure scoring function when passed an explicit `now` and normalized load/quotas. See the tests for executable examples. Run `npm test` (no install step or dependencies).
