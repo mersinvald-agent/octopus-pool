@@ -16,7 +16,10 @@ test('routing table keeps the pinned kinds, efforts and provider IDs', () => {
   });
   assert.equal(pick({kind: 'research'}).selected.model, 'gemini-4-carbon');
   assert.equal(pick({kind: 'research-review'}).selected.provider_interface_id, 'world_provider_claude_cli');
-  assert.equal(pick({kind: 'review', exclude: onlyCodex}).selected.reasoning_effort, 'max');
+  const codexReview = pick({kind: 'review', exclude: onlyCodex}).selected;
+  assert.deepEqual([codexReview.model, codexReview.reasoning_effort], ['gpt-6.3-astra', 'xhigh']);
+  const codexHard = pick({kind: 'hard', exclude: onlyCodex}).selected;
+  assert.deepEqual([codexHard.model, codexHard.reasoning_effort], ['gpt-6.3-astra', 'xhigh']);
 });
 
 test('hard filters run in strict order and enumerate every candidate', () => {

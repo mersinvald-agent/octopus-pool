@@ -145,7 +145,7 @@ test('CLI returns exit 2 with reasons, accepts file and stdin overrides, and doe
   const planning = cmd(home, ['pick', '--kind', 'research', '--allow-uninstalled']);
   assert.equal(planning.status, 0, planning.stderr);
   assert.equal(JSON.parse(planning.stdout).available, false);
-  assert.equal(cmd(home, [...args, '--typo']).status, 1);
+  assert.equal(cmd(home, [...args, '--typo']).status, 64);
   await assert.rejects(readFile(join(home, 'state/octopus-pool/dispatches.jsonl')), /ENOENT/);
 });
 

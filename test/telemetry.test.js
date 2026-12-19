@@ -78,7 +78,7 @@ test('pick emits schema v1 with the selected effort, load and native quota windo
   assert.deepEqual(row, {
     schema_version: 1, event: 'pick', router: 'octopus-pool', scope: 'ee_test', kind: 'eng',
     run_id: null, provider: 'codex', model: 'gpt-6.2-sol', effort: 'high',
-    policy_version: '46472b835f90', active_same_provider: 1,
+    policy_version: '953c658efdff', active_same_provider: 1,
     pre_quota: { status: 'ok', pace: selected.pace, windows: {
       session: { used_pct: 10, resets_at_ms: 1798152185250 },
       weekly: { used_pct: 17, resets_at_ms: 1798152185000 },
@@ -187,7 +187,7 @@ test('both disable controls suppress pick and record telemetry while preserving 
 test('refused picks and invalid records do not emit telemetry', async t => {
   const { ledger, cmd } = await fixture(t);
   assert.equal(cmd([...pick, '--exclude-agent', 'codex']).status, 2);
-  assert.equal(cmd(['record', '--kind', 'eng']).status, 1);
+  assert.equal(cmd(['record', '--kind', 'eng']).status, 64);
   await assert.rejects(stat(dirname(ledger)), { code: 'ENOENT' });
 });
 
@@ -216,7 +216,7 @@ test('symlinks, unwritable paths and nonprivate files or directories fail open',
   if (process.getuid() !== 0) paths.push(join(unwritable, 'octopus-pool.jsonl'));
   for (const [args, status] of [
     [pick, 0], [record, 0], [[...pick, '--exclude-agent', 'codex'], 2],
-    [['pick', '--kind', 'missing'], 1], [['record', '--kind', 'eng'], 1],
+    [['pick', '--kind', 'missing'], 64], [['record', '--kind', 'eng'], 64],
   ]) {
     const baseline = cmd([...args, '--no-telemetry']);
     assert.equal(baseline.status, status, baseline.stderr);

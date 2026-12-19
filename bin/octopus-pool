@@ -2,7 +2,7 @@
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import {
-  getRoute, initConfig, loadConfig, normalizeQuotaOverrides, observeHome, pickCandidate, recordDispatch, resolveHome,
+  initConfig, loadConfig, normalizeQuotaOverrides, observeHome, pickCandidate, recommend, recordDispatch, resolveHome,
 } from '../lib/index.js';
 import { isId } from '../lib/policy.js';
 import { appendPickTelemetry, policyVersion } from '../lib/telemetry.js';
@@ -18,7 +18,12 @@ const usage = `Usage:
 
 --project aliases --ee. Exclusions may be repeated. Picks default to
 OCTOPUS_EE_ID or ee_existence when no project is specified.
+
+Exit codes: 0 success, 1 operational error (config, I/O, home state),
+2 policy refusal from pick (allowed: false), 64 CLI usage error.
 `;
+const EX_USAGE = 64;
+class UsageError extends Error {}
 const string = { type: 'string' };
 const multiple = { type: 'string', multiple: true };
 const bool = { type: 'boolean' };
@@ -45,28 +50,45 @@ async function parseQuotas(path, config) {
   return normalizeQuotaOverrides(JSON.parse(data), config);
 }
 
+function parse(command, args) {
+  if (!commands.has(command)) throw new UsageError(`unknown command: ${command}`);
+  try {
+    return parseArgs({
+      args, options: { ...commands.get(command), home: string, help: { type: 'boolean', short: 'h' } },
+    }).values;
+  } catch (error) {
+    if (String(error.code).startsWith('ERR_PARSE_ARGS')) throw new UsageError(error.message);
+    throw error;
+  }
+}
+
+function requireKind(config, kind) {
+  if (!Object.hasOwn(config.routes, kind)) {
+    throw new UsageError(`unknown kind: ${kind}; known: ${Object.keys(config.routes).join(', ')}`);
+  }
+}
+
 async function main([command, ...args]) {
   if (!command || command === '--help' || command === '-h') {
     console.log(usage.trimEnd());
     return;
   }
-  if (!commands.has(command)) throw new Error(`unknown command: ${command}`);
-  const { values } = parseArgs({
-    args, options: { ...commands.get(command), home: string, help: { type: 'boolean', short: 'h' } },
-  });
+  const values = parse(command, args);
   if (values.help) { console.log(usage.trimEnd()); return; }
   const home = resolveHome(values.home);
   if (command === 'init-config') { output(await initConfig(home)); return; }
-  if (values.ee && values.project && values.ee !== values.project) throw new Error('--ee and --project disagree');
+  if (values.ee && values.project && values.ee !== values.project) throw new UsageError('--ee and --project disagree');
   const ee = values.ee ?? values.project ??
     (command === 'pick' ? process.env.OCTOPUS_EE_ID || 'ee_existence' : undefined);
-  if (ee !== undefined && !isId(ee)) throw new Error('invalid EE ID');
-  if (['pick', 'record'].includes(command) && !values.kind) throw new Error('--kind is required');
+  if (ee !== undefined && !isId(ee)) throw new UsageError('invalid EE ID');
+  if (['pick', 'record'].includes(command) && !values.kind) throw new UsageError('--kind is required');
   if (command === 'record') {
+    if (ee === undefined || !isId(values['run-id'])) throw new UsageError('record requires valid --ee and --run-id');
     const alias = values['reasoning-effort'];
     if (values.effort !== undefined && alias !== undefined && values.effort !== alias) {
-      throw new Error('--effort and --reasoning-effort disagree');
+      throw new UsageError('--effort and --reasoning-effort disagree');
     }
+    requireKind(await loadConfig(home), values.kind);
     const row = await recordDispatch(home, {
       kind: values.kind, ee, runId: values['run-id'], agent: values.agent, model: values.model,
       effort: values.effort ?? alias,
@@ -79,14 +101,24 @@ async function main([command, ...args]) {
     return;
   }
   const config = await loadConfig(home);
-  if (command === 'pick') getRoute(config, values.kind);
+  if (command === 'pick') {
+    requireKind(config, values.kind);
+    if (values.prefer !== undefined && !Object.hasOwn(config.providers, values.prefer)) {
+      throw new UsageError('--prefer must name a configured agent');
+    }
+  }
   const now = Date.now();
   const observed = await observeHome(home, { config, ee, excludeRuns: values['exclude-run'], now });
   const overrides = await parseQuotas(values['quotas-file'], config);
   const quotas = Object.fromEntries(Object.entries(observed.quotas).map(([agent, snapshot]) =>
     [agent, Object.hasOwn(overrides, agent) ? { source: 'override', rateLimits: overrides[agent] } : snapshot]));
+  const rateLimits = Object.fromEntries(Object.entries(quotas).map(([agent, snapshot]) => [agent, snapshot?.rateLimits]));
+  const reviewUsed = id => Object.hasOwn(observed.review.counts, id) ? observed.review.counts[id] : 0;
   if (command === 'status') {
-    if (values.json) output({ ee_id: ee ?? null, ...observed, quotas });
+    const recommendations = Object.fromEntries(Object.entries(observed.projects).map(([id, project]) => [id, recommend({
+      ee: id, config, now, providers: observed.providers, load: project.active, quotas: rateLimits, reviewUsed: reviewUsed(id),
+    })]));
+    if (values.json) output({ ee_id: ee ?? null, ...observed, quotas, recommendations });
     else {
       for (const [agent, provider] of Object.entries(observed.providers)) {
         const q = quotas[agent];
@@ -94,16 +126,17 @@ async function main([command, ...args]) {
         console.log(`${agent}: ${provider.available ? 'available' : provider.reason}; quota: ${windows.length ? windows.join(', ') + ' (' + q.source + ')' : 'unavailable'}`);
       }
       for (const [id, project] of Object.entries(observed.projects)) {
-        console.log(`${id}: ${Object.entries(project.active).map(([agent, n]) => `${agent}=${n}`).join(' ')}; reviews today=${observed.review.counts[id] ?? 0}`);
+        console.log(`${id}: ${Object.entries(project.active).map(([agent, n]) => `${agent}=${n}`).join(' ')}; reviews today=${reviewUsed(id)}`);
+        for (const [kind, pick] of Object.entries(recommendations[id])) {
+          console.log(`  ${kind}: ${pick.allowed ? `${pick.agent} ${pick.model} ${pick.reasoning_effort} score=${pick.score}` : pick.reason}`);
+        }
       }
     }
     return;
   }
   const result = pickCandidate({
     kind: values.kind, ee, config, now, providers: observed.providers,
-    load: observed.projects[ee]?.active,
-    quotas: Object.fromEntries(Object.entries(quotas).map(([agent, snapshot]) => [agent, snapshot?.rateLimits])),
-    reviewUsed: Object.hasOwn(observed.review.counts, ee) ? observed.review.counts[ee] : 0,
+    load: observed.projects[ee]?.active, quotas: rateLimits, reviewUsed: reviewUsed(ee),
     prefer: values.prefer, exclude: [...(values['exclude-agent'] ?? []), ...(values['exclude-provider'] ?? [])],
     allowUninstalled: values['allow-uninstalled'],
   });
@@ -121,5 +154,6 @@ async function main([command, ...args]) {
 
 main(process.argv.slice(2)).catch(error => {
   console.error(`octopus-pool: ${error.message}`);
-  process.exitCode = 1;
+  if (error instanceof UsageError) console.error('Run octopus-pool --help for usage.');
+  process.exitCode = error instanceof UsageError ? EX_USAGE : 1;
 });
