@@ -11,9 +11,13 @@ test('routing table keeps the pinned kinds, efforts and provider IDs', () => {
   const c = defaultConfig();
   assert.deepEqual(Object.fromEntries(Object.entries(c.routes).map(([key, route]) =>
     [key, route.candidates.map(r => r.agent)])), {
-    research: ['antigravity'], retrieve: ['claude', 'codex'], eng: ['claude', 'codex', 'antigravity'],
+    research: ['antigravity'], retrieve: ['claude', 'codex'], eng: ['claude', 'codex', 'antigravity', 'antigravity'],
     hard: ['claude', 'antigravity', 'codex', 'claude'], review: ['antigravity', 'claude', 'codex'], 'research-review': ['claude'],
   });
+  assert.deepEqual(c.routes.eng.candidates.slice(-2), [
+    { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+    { agent: 'antigravity', model: 'claude-opus-5-5', effort: 'high' },
+  ]);
   assert.equal(pick({kind: 'research'}).selected.model, 'gemini-4-carbon');
   assert.equal(pick({kind: 'research-review'}).selected.provider_interface_id, 'world_provider_claude_cli');
   const codexReview = pick({kind: 'review', exclude: onlyCodex}).selected;
@@ -43,7 +47,7 @@ test('hard filters run in strict order and enumerate every candidate', () => {
     exclude: ['world_provider_claude_cli'], load: { codex: 2, antigravity: 3 },
     quotas: { codex: { weekly: { usedPercent: 99 } } },
   });
-  assert.deepEqual(result.candidates.map(row => row.reason), ['excluded_agent', 'quota_exhausted', 'at_cap']);
+  assert.deepEqual(result.candidates.map(row => row.reason), ['excluded_agent', 'quota_exhausted', 'at_cap', 'at_cap']);
   assert.equal(pick({kind: 'research', providers: {}, allowUninstalled: true}).selected.available, false);
 });
 
@@ -57,6 +61,44 @@ test('clamps only the specified efforts and rejects unusable configuration', () 
   assert.throws(() => mergeConfig({ cap_per_provider: 0 }), /invalid cap/);
   assert.throws(() => mergeConfig({ routes: { eng: { candidates: [{ agent: 'codex', effort: 'wat' }] } } }), /invalid candidate/);
   assert.throws(() => mergeConfig({ routes: { review: { candidates: config.routes.eng.candidates } } }), /invalid route/);
+});
+
+test('Opus 5.5 effort cap applies only to Antigravity', () => {
+  const model = 'claude-opus-5-5';
+  const candidates = ['antigravity', 'claude'].flatMap(agent =>
+    ['medium', 'xhigh', 'max'].map(effort => ({ agent, model, effort })));
+  const config = mergeConfig({ routes: { eng: { candidates } } });
+  const result = pick({ config });
+  assert.deepEqual(result.candidates.map(row => [row.reasoning_effort, row.configured_effort]), [
+    ['medium', undefined], ['high', 'xhigh'], ['high', 'max'],
+    ['medium', undefined], ['xhigh', undefined], ['max', undefined],
+  ]);
+});
+
+test('Antigravity scores GPT and Gemini using bucket groups and legacy quota', () => {
+  const gpt = { agent: 'antigravity', model: 'gpt-test' };
+  const gemini = { agent: 'antigravity', model: 'gemini-4-neon' };
+  const metrics = (quota, candidate) => quotaMetrics(quota, candidate, { now });
+  const weekly = { usedPercent: 33 };
+  const buckets = [
+    { group: 'Claude and GPT models', usedPercent: 0, windowMinutes: 10080 },
+    { group: 'Gemini Models', usedPercent: 99, windowMinutes: 10080, resetsAt: null },
+  ];
+  assert.deepEqual(metrics({ weekly, buckets }, gpt), { quota_factor: 0.5, usable: 99, pace: 1 });
+  assert.deepEqual(metrics({ weekly, buckets }, gemini), { quota_factor: 0, usable: 0, pace: 0 });
+  const direct = {
+    '3p-5h': { usedPercent: 49.5, resetsAt: now + 150 * 60000 },
+    'gemini-weekly': { usedPercent: 99 },
+  };
+  assert.deepEqual(metrics(direct, gpt), { quota_factor: 0.5, usable: 49.5, pace: 1 });
+  assert.deepEqual(metrics(direct, gemini), { quota_factor: 0, usable: 0, pace: 0 });
+  for (const candidate of [gpt, gemini]) {
+    const pace = 66 / 99;
+    assert.deepEqual(metrics({ weekly }, candidate), { quota_factor: pace / (1 + pace), usable: 66, pace });
+    assert.deepEqual(metrics(null, candidate), { quota_factor: 0.3, usable: null, pace: null });
+  }
+  assert.deepEqual(metrics({ weekly, buckets: [buckets[1]] }, gpt), metrics(null, gpt));
+  assert.deepEqual(metrics({ weekly, buckets: [buckets[0]] }, gemini), metrics({ weekly }, gemini));
 });
 
 test('quota pace uses independent bottlenecks and score is rounded after weighting', () => {

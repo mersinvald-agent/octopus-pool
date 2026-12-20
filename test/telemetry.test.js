@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const cli = fileURLToPath(new URL('../bin/octopus-pool', import.meta.url));
-const clock = 'data:text/javascript,Date.now%20%3D%20()%20%3D%3E%201797595200000';
+const now = 1797595200000;
+const clock = `data:text/javascript,${encodeURIComponent(`Date.now = () => ${now}`)}`;
 const codex = 'world_provider_codex';
+const antigravity = 'world_provider_antigravity';
 const pick = ['pick', '--kind', 'eng', '--ee', 'ee_test', '--json'];
 const record = ['record', '--kind', 'eng', '--ee', 'ee_test', '--run-id', 'run_test',
   '--agent', 'codex', '--model', 'gpt-6.2-sol'];
@@ -30,7 +32,7 @@ async function fixture(t) {
   const cmd = (args, env = {}) => {
     const { status, stdout, stderr, error } = spawnSync(
       process.execPath, ['--import', clock, cli, ...args, '--home', home], {
-        encoding: 'utf8', timeout: 5000,
+        encoding: 'utf8', timeout: 15_000,
         env: { ...process.env, HOME: root, XDG_STATE_HOME: '', POOL_TELEMETRY_DIR: '',
           OCTOPUS_POOL_TELEMETRY_PATH: ledger, OCTOPUS_POOL_TELEMETRY_DISABLED: '', ...env },
       },
@@ -78,7 +80,7 @@ test('pick emits schema v1 with the selected effort, load and native quota windo
   assert.deepEqual(row, {
     schema_version: 1, event: 'pick', router: 'octopus-pool', scope: 'ee_test', kind: 'eng',
     run_id: null, provider: 'codex', model: 'gpt-6.2-sol', effort: 'high',
-    policy_version: '953c658efdff', active_same_provider: 1,
+    policy_version: '7dd991637df8', active_same_provider: 1,
     pre_quota: { status: 'ok', pace: selected.pace, windows: {
       session: { used_pct: 10, resets_at_ms: 1798152185250 },
       weekly: { used_pct: 17, resets_at_ms: 1798152185000 },
@@ -89,6 +91,99 @@ test('pick emits schema v1 with the selected effort, load and native quota windo
   assert.equal((await stat(dirname(ledger))).mode & 0o777, 0o700);
   assert.equal((await stat(ledger)).mode & 0o777, 0o600);
   await assert.rejects(readFile(join(home, dispatches)), { code: 'ENOENT' });
+});
+
+test('file and Octopus ledger buckets route Opus and Gemini independently and report their selected windows', async t => {
+  const opus = 'claude-opus-5-5';
+  const neon = 'gemini-4-neon';
+  const geminiFiveHourReset = now + 300 * 60000 + 250;
+  const geminiWeeklyReset = now + 10080 * 60000;
+  for (const source of ['override', 'ledger']) {
+    await t.test(source, async t => {
+      const { home, ledger, cmd } = await fixture(t);
+      await put(home, `registry/interface/${antigravity}/interface.json`, {
+        id: antigravity, role: 'provider', interface_type: 'world',
+      });
+      const status = ['status', '--ee', 'ee_test', '--json'];
+      const oldStatus = cmd(status);
+      assert.equal(oldStatus.status, 0, oldStatus.stderr);
+      assert.equal(JSON.parse(oldStatus.stdout).quotas.antigravity, null);
+      const args = [...pick, '--exclude-agent', 'codex'];
+      const missing = cmd([...args, '--no-telemetry']);
+      assert.equal(missing.status, 0, missing.stderr);
+      const oldPick = JSON.parse(missing.stdout).selected;
+      assert.deepEqual([oldPick.model, oldPick.quota_factor, oldPick.pace], [neon, 0.3, null]);
+
+      const path = join(home, 'buckets.json');
+      const flags = source === 'override' ? ['--quotas-file', path] : [];
+      const save = async rateLimits => {
+        if (source === 'override') {
+          await put(home, 'buckets.json', { [antigravity]: { rateLimits } });
+        } else {
+          const hash = '01'.repeat(32);
+          await put(home, 'ledger/blobs/' + hash, { rateLimits });
+          await put(home, 'ledger/movements.jsonl', {
+            kind: 'InterfaceOutbound', from: { Interface: antigravity }, recorded_at_unix_ms: now,
+            artifact: { id: 'provider.account.rate_limits.updated:test', content: Array(32).fill(1) },
+          });
+        }
+      };
+      for (const [thirdPartyUsed, geminiUsed, expected] of [[0, 18, opus], [99, 18, neon], [0, 100, opus]]) {
+        await save({
+          provider: 'antigravity',
+          session: { usedPercent: 18, windowMinutes: 300, resetsAt: geminiFiveHourReset },
+          weekly: { usedPercent: geminiUsed, windowMinutes: 10080, resetsAt: geminiWeeklyReset },
+          buckets: [
+            { id: 'gemini-weekly', group: 'Gemini Models', usedPercent: geminiUsed, windowMinutes: 10080,
+              resetsAt: geminiWeeklyReset },
+            { id: 'gemini-5h', group: 'Gemini Models', usedPercent: 18, windowMinutes: 300,
+              resetsAt: geminiFiveHourReset / 1000 },
+            { id: '3p-weekly', group: 'Claude and GPT models', usedPercent: thirdPartyUsed, windowMinutes: 10080,
+              resetsAt: null },
+            { id: '3p-5h', group: 'Claude and GPT models', usedPercent: 0, windowMinutes: 300, resetsAt: null },
+          ],
+        });
+        const result = cmd([...pick, ...flags]);
+        assert.equal(result.status, 0, result.stderr);
+        const { selected, candidates } = JSON.parse(result.stdout);
+        const hosted = candidates.find(row => row.agent === 'antigravity' && row.model === opus);
+        const gemini = candidates.find(row => row.model === neon);
+        assert.deepEqual([selected.agent, selected.model, selected.reasoning_effort], ['antigravity', expected, 'high']);
+        assert.equal(hosted.allowed, thirdPartyUsed < 99);
+        assert.equal(gemini.allowed, geminiUsed < 99);
+        if (hosted.allowed) assert.deepEqual([hosted.pace, hosted.quota_factor], [1, 0.5]);
+        else assert.equal(hosted.reason, 'quota_exhausted');
+        if (gemini.allowed) assert.equal(gemini.pace, 81 / 99);
+        else assert.equal(gemini.reason, 'quota_exhausted');
+      }
+      const observed = cmd([...status, ...flags]);
+      assert.equal(observed.status, 0, observed.stderr);
+      const snapshot = JSON.parse(observed.stdout).quotas.antigravity;
+      assert.equal(snapshot.source, source);
+      assert.equal(snapshot.rateLimits.buckets.find(bucket => bucket.id === '3p-weekly').resetsAt, null);
+      assert.equal(snapshot.rateLimits.buckets.find(bucket => bucket.id === 'gemini-5h').resetsAt, geminiFiveHourReset);
+      const table = cmd(['status', '--ee', 'ee_test', ...flags]);
+      assert.equal(table.status, 0, table.stderr);
+      assert.match(table.stdout, /3p-weekly 0% used/);
+      assert.doesNotMatch(table.stdout, /undefined% used/);
+
+      const rows = await jsonl(ledger);
+      const thirdParty = {
+        status: 'ok', pace: 1, windows: {
+          '3p-5h': { used_pct: 0, resets_at_ms: null },
+          '3p-weekly': { used_pct: 0, resets_at_ms: null },
+        },
+      };
+      assert.deepEqual(rows.map(row => [row.schema_version, row.provider, row.model, row.pre_quota]), [
+        [1, 'antigravity', opus, thirdParty],
+        [1, 'antigravity', neon, { status: 'ok', pace: 81 / 99, windows: {
+          'gemini-5h': { used_pct: 18, resets_at_ms: geminiFiveHourReset },
+          'gemini-weekly': { used_pct: 18, resets_at_ms: geminiWeeklyReset },
+        } }],
+        [1, 'antigravity', opus, thirdParty],
+      ]);
+    });
+  }
 });
 
 test('record preserves dispatch fields and emits a joinable pick with explicit or resolved effort', async t => {

@@ -139,7 +139,7 @@ test('CLI returns exit 2 with reasons, accepts file and stdin overrides, and doe
     const result = cmd(home, [...args, '--quotas-file', path], { input: await readFile(quotaFile, 'utf8') });
     assert.equal(result.status, 2, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout).candidates.map(r => r.reason), [
-      'provider_not_installed', 'quota_exhausted', 'provider_not_installed',
+      'provider_not_installed', 'quota_exhausted', 'provider_not_installed', 'provider_not_installed',
     ]);
   }
   const planning = cmd(home, ['pick', '--kind', 'research', '--allow-uninstalled']);
@@ -165,6 +165,21 @@ test('quota overrides retain only validated windows', () => {
     claude: {}, codex: { weekly: { usedPercent: 20, resetsAt: now } },
   });
   assert.throws(() => normalizeQuotaOverrides({codex: {weekly:{usedPercent: '20'}}}), /invalid quota window/);
+});
+
+test('quota overrides normalize bucket maps and direct bucket window keys', () => {
+  const fiveHours = { usedPercent: 9, resetsAt: now / 1000 + 0.125 };
+  const weekly = { usedPercent: 0, resetsAt: null };
+  const buckets = { 'gemini-5h': fiveHours, '3p-weekly': weekly };
+  const normalized = { ...fiveHours, resetsAt: now + 125 };
+  assert.deepEqual(normalizeQuotaOverrides({ antigravity: { buckets } }), {
+    antigravity: { buckets: [{ id: 'gemini-5h', ...normalized }, { id: '3p-weekly', ...weekly }] },
+  });
+  assert.deepEqual(normalizeQuotaOverrides({ antigravity: buckets }), {
+    antigravity: { 'gemini-5h': normalized, '3p-weekly': weekly },
+  });
+  assert.throws(() => normalizeQuotaOverrides({ antigravity: { '3p-weekly': { usedPercent: '0' } } }),
+    /invalid quota window: antigravity\.3p-weekly/);
 });
 
 test('API-key custom providers require owner-only environment.json and fail closed without cloud fallback', async t => {

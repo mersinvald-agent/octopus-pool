@@ -122,7 +122,9 @@ async function main([command, ...args]) {
     else {
       for (const [agent, provider] of Object.entries(observed.providers)) {
         const q = quotas[agent];
-        const windows = Object.entries(q?.rateLimits ?? {}).map(([name, window]) => `${name} ${window.usedPercent}% used`);
+        const { buckets = [], ...named } = q?.rateLimits ?? {};
+        const windows = [...Object.entries(named), ...buckets.map(bucket => [bucket.id ?? bucket.group ?? 'bucket', bucket])]
+          .map(([name, window]) => `${name} ${window.usedPercent}% used`);
         console.log(`${agent}: ${provider.available ? 'available' : provider.reason}; quota: ${windows.length ? windows.join(', ') + ' (' + q.source + ')' : 'unavailable'}`);
       }
       for (const [id, project] of Object.entries(observed.projects)) {

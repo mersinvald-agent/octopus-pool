@@ -24,7 +24,8 @@ octopus-pool init-config
 - Review and research-review share a per-project cap of two unique run IDs per local calendar day. `record` appends to `state/octopus-pool/dispatches.jsonl`; retries for the same project/run count only once, on the date of the first review record. Picks are snapshots, not reservations: serialize pick → create → record if dispatchers must enforce a hard cap across concurrent dispatches.
 - `init-config` writes defaults to `config/octopus-pool.json` without overwriting. Config overrides defaults at the field, `scoring` key, provider-map entry, project entry or complete route entry level. Routes specify ordered `{agent, model, effort}` candidates; the default kinds are research, retrieve, eng, hard, review and research-review, and custom kinds (for example local-model routes) may be added. `research` and `research-review` are pinned to their single default route.
 - `scoring` (`w_load` 0.45, `w_quota` 0.55, `target_used_pct` 99, `min_time_fraction` 0.0001) tunes the score; `projects` maps an EE ID to `cap_per_provider` and/or `review_daily_cap` overrides.
-- Efforts above a model's maximum are clamped (Gemini Neon → high, Claude Fable and GPT-6.3 Astra → xhigh); a clamped row reports `configured_effort`.
+- The default `eng` route lists Antigravity Claude Opus 5.5 after Gemini Neon. Both use `high`.
+- The router caps Gemini Neon at `high` and Claude Fable and GPT-6.3 Astra at `xhigh`. The `high` cap for Claude Opus 5.5 applies only to Antigravity. A capped row reports `configured_effort`.
 
 ## What it reads
 
@@ -32,18 +33,32 @@ The router resolves installed provider families from `registry/interface` descri
 
 Quotas are the newest matching native ledger snapshot or retained account token-count snapshot from Octopus-owned provider session rollouts. Status reports the source and observation time, not a new account query. Reset times are applied at pick time. Missing quota data is not a rejection; it gets the configured quota factor (default 0.30). Credits and `extraUsage` never affect routing.
 
-Use `--quotas-file quota.json` or `--quotas-file -` on status or pick to replace the observed windows for specific providers (unlisted providers keep native telemetry). The file maps agent or provider-interface IDs to window maps or `null` (explicitly unavailable). Windows are `session`, `weekly`, `fableWeekly`, and `monthly`; optional `resetsAt` is Unix **milliseconds** and optional `windowMinutes` is the window length:
+Use `--quotas-file quota.json` or `--quotas-file -` on status or pick to replace the observed windows for specific providers.
+The file maps agent or provider-interface IDs to window maps or `null` for unavailable quotas. Other providers keep their observed quotas.
+Standard windows are `session`, `weekly`, `fableWeekly`, and `monthly`. Optional `resetsAt` is Unix milliseconds. Optional `windowMinutes` is the window length.
+
+Antigravity Claude and GPT models use `3p-5h` and `3p-weekly`. Antigravity Gemini models use `gemini-5h` and `gemini-weekly`.
+The router reads these buckets from ledger snapshots and quota overrides. Overrides accept a `buckets` array with `id` fields, a `buckets` map keyed by ID, or window keys directly.
+Bucket reset times can use Unix seconds or milliseconds. If a reset time is null or absent, the pace calculation uses the full window length.
+Legacy snapshots supply `session` and `weekly` windows when no bucket data exists. Gemini can also use these windows when its buckets are missing.
 
 ```json
 {
   "codex": { "session": { "usedPercent": 22, "windowMinutes": 300 } },
-  "world_provider_claude_cli": { "fableWeekly": { "usedPercent": 48, "resetsAt": 1797894298000 } }
+  "world_provider_claude_cli": { "fableWeekly": { "usedPercent": 48, "resetsAt": 1797894298000 } },
+  "antigravity": {
+    "buckets": [
+      { "id": "3p-5h", "usedPercent": 0, "resetsAt": null },
+      { "id": "3p-weekly", "usedPercent": 0, "resetsAt": null }
+    ]
+  }
 }
 ```
 
 ## Telemetry
 
 Successful `pick` and `record` commands append schema v1 JSONL to `~/.local/state/pool-telemetry/octopus-pool.jsonl`.
+An Antigravity pick with bucket data for its model reports those bucket IDs in `pre_quota.windows`.
 If set, `XDG_STATE_HOME` replaces `~/.local/state`, and `POOL_TELEMETRY_DIR` replaces the telemetry directory.
 `OCTOPUS_POOL_TELEMETRY_PATH` overrides the full path.
 The telemetry file and its parent directory must be private and owned by the user who runs the command.
