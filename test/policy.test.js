@@ -78,6 +78,7 @@ test('Opus 5.5 effort cap applies only to Antigravity', () => {
 test('Antigravity scores GPT and Gemini using bucket groups and legacy quota', () => {
   const gpt = { agent: 'antigravity', model: 'gpt-test' };
   const gemini = { agent: 'antigravity', model: 'gemini-4-neon' };
+  const unknown = { agent: 'antigravity', model: 'unmapped-model' };
   const metrics = (quota, candidate) => quotaMetrics(quota, candidate, { now });
   const weekly = { usedPercent: 33 };
   const buckets = [
@@ -92,13 +93,31 @@ test('Antigravity scores GPT and Gemini using bucket groups and legacy quota', (
   };
   assert.deepEqual(metrics(direct, gpt), { quota_factor: 0.5, usable: 49.5, pace: 1 });
   assert.deepEqual(metrics(direct, gemini), { quota_factor: 0, usable: 0, pace: 0 });
+  const pace = 66 / 99;
+  assert.deepEqual(metrics({ weekly }, gemini), { quota_factor: pace / (1 + pace), usable: 66, pace });
+  assert.deepEqual(metrics({ weekly }, gpt), metrics(null, gpt));
+  assert.deepEqual(metrics({ weekly }, unknown), metrics(null, unknown));
   for (const candidate of [gpt, gemini]) {
-    const pace = 66 / 99;
-    assert.deepEqual(metrics({ weekly }, candidate), { quota_factor: pace / (1 + pace), usable: 66, pace });
     assert.deepEqual(metrics(null, candidate), { quota_factor: 0.3, usable: null, pace: null });
   }
   assert.deepEqual(metrics({ weekly, buckets: [buckets[1]] }, gpt), metrics(null, gpt));
   assert.deepEqual(metrics({ weekly, buckets: [buckets[0]] }, gemini), metrics({ weekly }, gemini));
+});
+
+test('Antigravity legacy Gemini quota stays separate from Opus quota', () => {
+  const weekly = { usedPercent: 99 };
+  for (const antigravity of [{ weekly }, { weekly, buckets: [] }]) {
+    const result = pick({ quotas: { antigravity }, exclude: ['claude', 'codex'] });
+    const [gemini, opus] = result.candidates.slice(-2);
+    assert.equal(gemini.model, 'gemini-4-neon');
+    assert.equal(gemini.reason, 'quota_exhausted');
+    assert.equal(opus.model, 'claude-opus-5-5');
+    assert.equal(opus.allowed, true);
+    assert.equal(opus.quota_factor, 0.3);
+    assert.equal(opus.usable, null);
+    assert.equal(opus.pace, null);
+    assert.equal(result.selected, opus);
+  }
 });
 
 test('quota pace uses independent bottlenecks and score is rounded after weighting', () => {
