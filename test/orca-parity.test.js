@@ -57,8 +57,17 @@ test('per-EE project overrides change the load cap and review cap only for that 
 test('research and research-review stay pinned to their single route', () => {
   const pinned = defaultConfig().routes;
   assert.doesNotThrow(() => mergeConfig({ routes: { research: pinned.research } }));
-  assert.throws(() => mergeConfig({ routes: { research: { candidates: [{ agent: 'claude', model: 'claude-opus-5-5', effort: 'high' }] } } }),
-    /research requires antigravity \/ gemini-4-carbon \/ high/);
+  const previous = { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' };
+  const config = mergeConfig({ routes: { research: { candidates: [previous] } } });
+  assert.deepEqual(config.routes.research, pinned.research);
+  for (const candidates of [
+    [{ agent: 'claude', model: 'claude-opus-5-5', effort: 'high' }],
+    [{ ...previous, effort: 'medium' }],
+    [...pinned.research.candidates, previous],
+  ]) {
+    assert.throws(() => mergeConfig({ routes: { research: { candidates } } }),
+      /research requires antigravity \/ gemini-4-neon \/ high/);
+  }
   assert.throws(() => mergeConfig({ routes: { 'research-review': { daily_cap_group: 'review', candidates: [
     { agent: 'claude', model: 'claude-fable-5-2', effort: 'xhigh' }] } } }), /research-review requires claude/);
   // Custom local kinds (e.g. qwen4 routes) and overrides of other default kinds remain free.
@@ -84,7 +93,7 @@ test('recommend returns one compact pick per configured kind', () => {
   const rows = recommend({ now, providers: available, ee: 'ee_x', reviewUsed: 2 });
   assert.deepEqual(Object.keys(rows), Object.keys(defaultConfig().routes));
   assert.deepEqual(rows.research, {
-    allowed: true, agent: 'antigravity', model: 'gemini-4-carbon', reasoning_effort: 'high',
+    allowed: true, agent: 'antigravity', model: 'gemini-4-neon', reasoning_effort: 'high',
     provider_interface_id: 'world_provider_antigravity', score: 0.615,
   });
   assert.deepEqual(rows['research-review'], {
@@ -105,7 +114,8 @@ test('CLI status includes recommendations; usage errors exit 64 and policy refus
   assert.equal(status.status, 0, status.stderr);
   const body = JSON.parse(status.stdout);
   assert.deepEqual(Object.keys(body.recommendations), ['ee_x']);
-  assert.equal(body.recommendations.ee_x.eng.agent, 'codex');
+  const { agent, model, reasoning_effort } = body.recommendations.ee_x.eng;
+  assert.deepEqual([agent, model, reasoning_effort], ['codex', 'gpt-6.2-sol', 'high']);
   assert.equal(body.recommendations.ee_x.research.reason, 'provider_not_installed');
   const table = run(['status', '--ee', 'ee_x']);
   assert.match(table.stdout, /^ {2}hard: codex gpt-6\.3-astra xhigh score=/m);
