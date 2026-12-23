@@ -80,7 +80,7 @@ test('pick emits schema v1 with the selected effort, load and native quota windo
   assert.deepEqual(row, {
     schema_version: 1, event: 'pick', router: 'octopus-pool', scope: 'ee_test', kind: 'eng',
     run_id: null, provider: 'codex', model: 'gpt-6.2-sol', effort: 'high',
-    policy_version: 'a82695e993ef', active_same_provider: 1,
+    policy_version: '6d3649faa2f2', active_same_provider: 1,
     pre_quota: { status: 'ok', pace: selected.pace, windows: {
       session: { used_pct: 10, resets_at_ms: 1798152185250 },
       weekly: { used_pct: 17, resets_at_ms: 1798152185000 },

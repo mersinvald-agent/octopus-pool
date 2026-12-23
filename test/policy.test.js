@@ -18,6 +18,9 @@ test('routing table keeps the pinned kinds, efforts and provider IDs', () => {
     { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
     { agent: 'antigravity', model: 'claude-opus-5-5', effort: 'high' },
   ]);
+  assert.deepEqual(c.routes.retrieve.candidates[0], { agent: 'claude', model: 'claude-sonnet-5-6', effort: 'high' });
+  assert.deepEqual(c.routes.eng.candidates[0], { agent: 'claude', model: 'claude-opus-5-6', effort: 'high' });
+  assert.deepEqual(c.routes.hard.candidates[3], { agent: 'claude', model: 'claude-opus-5-6', effort: 'xhigh' });
   const research = pick({ kind: 'research' }).selected;
   assert.deepEqual([research.model, research.reasoning_effort], ['gemini-4-neon', 'high']);
   assert.equal(pick({kind: 'research-review'}).selected.provider_interface_id, 'world_provider_claude_cli');

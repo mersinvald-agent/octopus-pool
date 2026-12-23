@@ -25,6 +25,7 @@ octopus-pool init-config
 - Review and research-review share a per-project cap of two unique run IDs per local calendar day. `record` appends to `state/octopus-pool/dispatches.jsonl`; retries for the same project/run count only once, on the date of the first review record. Picks are snapshots, not reservations: serialize pick → create → record if dispatchers must enforce a hard cap across concurrent dispatches.
 - `init-config` writes defaults to `config/octopus-pool.json` without overwriting. Config overrides defaults at the field, `scoring` key, provider-map entry, project entry or complete route entry level. Routes specify ordered `{agent, model, effort}` candidates; the default kinds are research, retrieve, eng, hard, review and research-review, and custom kinds (for example local-model routes) may be added. `research` and `research-review` are pinned to their single default route.
 - `scoring` (`w_load` 0.45, `w_quota` 0.55, `target_used_pct` 99, `min_time_fraction` 0.0001) tunes the score; `projects` maps an EE ID to `cap_per_provider` and/or `review_daily_cap` overrides.
+- Default Claude CLI routes use `claude-opus-5-6` (`eng` at `high`, `hard` fallback at `xhigh`) and `claude-sonnet-5-6` (`retrieve` at `high`).
 - The default `eng` route lists Antigravity Claude Opus 5.5 after Gemini Neon. Both use `high`.
 - The router caps Gemini Neon at `high` and Claude Fable and GPT-6.3 Astra at `xhigh`. The `high` cap for Claude Opus 5.5 applies only to Antigravity. A capped row reports `configured_effort`.
 
